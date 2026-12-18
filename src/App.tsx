@@ -11,7 +11,22 @@ import * as XLSX from 'xlsx';
 
 // --- SHARED CHANNEL ---
 const channel = new BroadcastChannel('quiz_projection');
-const isProjection = new URLSearchParams(window.location.search).get('projection') === 'true';
+const urlParams = new URLSearchParams(window.location.search);
+const isProjection = urlParams.get('projection') === 'true';
+// Projection: id of the operator tab that opened it (it follows only that tab)
+const followedMasterId = urlParams.get('master');
+// Operator: id of this tab. Kept in sessionStorage so it survives a reload of the same tab.
+const MASTER_ID = (() => {
+  if (isProjection) return '';
+  const fresh = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
+  try {
+    let id = sessionStorage.getItem('quiz_master_id');
+    if (!id) { id = fresh(); sessionStorage.setItem('quiz_master_id', id); }
+    return id;
+  } catch { return fresh(); }
+})();
+// Operator -> projection messages carry the operator id
+const sendToProjection = (msg: Record<string, unknown>) => channel.postMessage({ ...msg, master: MASTER_ID });
 
 // --- TYPES ---
 interface Question {
@@ -124,7 +139,7 @@ export default function App() {
 
   const celebration = useCallback(() => {
     // Master sends trigger to projection
-    if (!isProjection) channel.postMessage({ type: 'CELEBRATE' });
+    if (!isProjection) sendToProjection({ type: 'CELEBRATE' });
 
     if (confettiCanvasRef.current && !confettiInstance.current) {
       confettiInstance.current = confetti.create(confettiCanvasRef.current, { resize: true, useWorker: true });
@@ -144,7 +159,7 @@ export default function App() {
   }, [isProjection]);
 
   const actualOpen = (screen: any) => {
-    const url = window.location.origin + window.location.pathname + '?projection=true';
+    const url = window.location.origin + window.location.pathname + '?projection=true&master=' + encodeURIComponent(MASTER_ID);
     const features = 'popup=yes,menubar=no,toolbar=no,location=no,status=no,directories=no,resizable=yes,scrollbars=no';
 
     let specs = features;
@@ -186,7 +201,7 @@ export default function App() {
   };
 
   const handleStopProjection = () => {
-    channel.postMessage({ type: 'CLOSE_PROJECTION' });
+    sendToProjection({ type: 'CLOSE_PROJECTION' });
     if (projectionWindowRef.current && !projectionWindowRef.current.closed) {
       projectionWindowRef.current.close();
     }
@@ -278,7 +293,7 @@ export default function App() {
   // Reads only refs, so it is safe to call from listeners and timers created once
   const broadcastState = () => {
     if (isProjection || !lastPayloadRef.current) return;
-    channel.postMessage({ type: 'SYNC_STATE', changedAt: lastChangeAtRef.current, payload: lastPayloadRef.current });
+    sendToProjection({ type: 'SYNC_STATE', changedAt: lastChangeAtRef.current, payload: lastPayloadRef.current });
   };
   useEffect(() => {
     if (isProjection) return;
@@ -311,6 +326,8 @@ export default function App() {
       const { type, payload, changedAt } = event.data;
 
       if (isProjection) {
+        // Ignore other operator tabs: follow only the tab that opened this projection
+        if (followedMasterId && event.data.master !== undefined && event.data.master !== followedMasterId) return;
         if (type === 'SYNC_STATE') {
           // Keep only the newest state; repeats of the same state are skipped
           if (!changedAt || !payload || changedAt <= lastAppliedChangeAt.current) return;
@@ -853,7 +870,7 @@ export default function App() {
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
               {projectionActive && (
                 <button
-                  onClick={() => channel.postMessage({ type: 'GO_FULLSCREEN' })}
+                  onClick={() => sendToProjection({ type: 'GO_FULLSCREEN' })}
                   className="btn-primary"
                   style={{ background: 'var(--yellow)', color: 'black', padding: '8px 15px', fontSize: '0.8rem', boxShadow: 'none' }}
                 >
