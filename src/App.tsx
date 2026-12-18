@@ -115,8 +115,12 @@ export default function App() {
   const projectionWindowRef = useRef<Window | null>(null);
   const confettiCanvasRef = useRef<HTMLCanvasElement>(null);
   const confettiInstance = useRef<any>(null);
-  const syncSeq = useRef(0); // Master sequence
-  const lastSeqReceived = useRef(0); // Projection sequence
+  // SYNC: each state carries the time it last changed (changedAt). The projection keeps
+  // only the newest state, so a reloaded master tab (whose counters restart) is never ignored,
+  // and a forgotten old master tab can't overwrite the live one.
+  const lastChangeAtRef = useRef(0); // Master: when its state last changed
+  const lastPayloadRef = useRef<any>(null); // Master: last state sent
+  const lastAppliedChangeAt = useRef(0); // Projection: newest state applied
 
   const celebration = useCallback(() => {
     // Master sends trigger to projection
@@ -269,8 +273,13 @@ export default function App() {
     };
   }, [view, gameTitle, questions, groups, currentQuestionIndex, showAnswer, gamePoints, rankingTitle, rankingSubtitle, activeGroupId, groupAnswers, fitMode, answersByQuestion, awardsByQuestion, revealedByQuestion]);
 
-  // 1. MASTER: Push state on changes (using sequence and deduplication for stability)
+  // 1. MASTER: Push state on changes (deduplicated, stamped with changedAt)
   const lastStateSentStr = useRef('');
+  // Reads only refs, so it is safe to call from listeners and timers created once
+  const broadcastState = () => {
+    if (isProjection || !lastPayloadRef.current) return;
+    channel.postMessage({ type: 'SYNC_STATE', changedAt: lastChangeAtRef.current, payload: lastPayloadRef.current });
+  };
   useEffect(() => {
     if (isProjection) return;
     const currentState = {
@@ -282,20 +291,30 @@ export default function App() {
     const s = JSON.stringify(currentState);
     if (s !== lastStateSentStr.current) {
       lastStateSentStr.current = s;
-      syncSeq.current += 1;
-      channel.postMessage({ type: 'SYNC_STATE', seq: syncSeq.current, payload: currentState });
+      lastChangeAtRef.current = Math.max(Date.now(), lastChangeAtRef.current + 1);
+      lastPayloadRef.current = currentState;
+      broadcastState();
     }
   }, [view, gameTitle, questions, groups, currentQuestionIndex, showAnswer, gamePoints, rankingTitle, rankingSubtitle, activeGroupId, groupAnswers, fitMode, answersByQuestion, awardsByQuestion, revealedByQuestion, isProjection]);
+
+  // MASTER: re-send the full state every second, so the projection heals by itself
+  // if it ever missed or dropped an update (no need to stop and restart the projection).
+  useEffect(() => {
+    if (isProjection) return;
+    const id = setInterval(broadcastState, 1000);
+    return () => clearInterval(id);
+  }, [isProjection]);
 
   // 2. REGISTRATION: Setup listeners once (STABLE)
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      const { type, payload, seq } = event.data;
+      const { type, payload, changedAt } = event.data;
 
       if (isProjection) {
         if (type === 'SYNC_STATE') {
-          if (!seq || seq <= lastSeqReceived.current) return;
-          lastSeqReceived.current = seq;
+          // Keep only the newest state; repeats of the same state are skipped
+          if (!changedAt || !payload || changedAt <= lastAppliedChangeAt.current) return;
+          lastAppliedChangeAt.current = changedAt;
           const s = payload;
           if (s.view !== undefined) setView(s.view);
           if (s.gameTitle !== undefined) setGameTitle(s.gameTitle);
@@ -325,6 +344,8 @@ export default function App() {
         if (type === 'REQUEST_STATE' || type === 'PROJECTION_ALIVE' || type === 'PING_PROJECTION') {
           setProjectionActive(true);
         }
+        // A projection that just opened gets the current game immediately
+        if (type === 'REQUEST_STATE') broadcastState();
       }
     };
 
